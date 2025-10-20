@@ -28,9 +28,6 @@ def get_task_ratio_dict(tasks, total=False, parent_ratio=1.0):
     else:
         divisor = len(tasks) / parent_ratio
     ratio = {}
-    for task in tasks:
-        ratio.setdefault(task, 0)
-        ratio[task] += task.weight if hasattr(task, 'weight') else 1
 
     # get percentage
     ratio_percent = dict((k, float(v) / divisor) for k, v in six.iteritems(ratio))
