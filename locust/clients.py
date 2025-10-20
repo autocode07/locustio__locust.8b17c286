@@ -47,30 +47,18 @@ class HttpSession(requests.Session):
                            response, even if the response code is ok (2xx). The opposite also works, one can use catch_response to catch a request
                            and then mark it as successful even if the response code was not (i.e 500 or 404).
     """
+
     def __init__(self, base_url, *args, **kwargs):
         super(HttpSession, self).__init__(*args, **kwargs)
-
         self.base_url = base_url
-        
-        # Check for basic authentication
-        parsed_url = urlparse(self.base_url)
-        if parsed_url.username and parsed_url.password:
-            netloc = parsed_url.hostname
-            if parsed_url.port:
-                netloc += ":%d" % parsed_url.port
-            
-            # remove username and password from the base_url
-            self.base_url = urlunparse((parsed_url.scheme, netloc, parsed_url.path, parsed_url.params, parsed_url.query, parsed_url.fragment))
-            # configure requests to use basic auth
-            self.auth = HTTPBasicAuth(parsed_url.username, parsed_url.password)
-    
+
     def _build_url(self, path):
         """ prepend url with hostname unless it's already an absolute URL """
         if absolute_http_url_regexp.match(path):
             return path
         else:
-            return "%s%s" % (self.base_url, path)
-    
+            return self.base_url + path
+
     def request(self, method, url, name=None, catch_response=False, **kwargs):
         """
         Constructs and sends a :py:class:`requests.Request`.
@@ -100,54 +88,57 @@ class HttpSession(requests.Session):
         :param verify: (optional) if ``True``, the SSL cert will be verified. A CA_BUNDLE path can also be provided.
         :param cert: (optional) if String, path to ssl client cert file (.pem). If Tuple, ('cert', 'key') pair.
         """
-        
-        # prepend url with hostname unless it's already an absolute URL
+        # Build the URL (prepend base_url if needed)
         url = self._build_url(url)
         
-        # store meta data that is used when reporting the request to locust's statistics
-        request_meta = {}
+        # Use url as name if name is not provided
+        if name is None:
+            name = url
         
-        # set up pre_request hook for attaching meta data to the request object
-        request_meta["method"] = method
-        request_meta["start_time"] = time.time()
+        # Record start time
+        start_time = time.time()
         
+        # Make the request
         response = self._send_request_safe_mode(method, url, **kwargs)
         
-        # record the consumed time
-        request_meta["response_time"] = (time.time() - request_meta["start_time"]) * 1000
+        # Calculate response time
+        response_time = int((time.time() - start_time) * 1000)
         
-    
-        request_meta["name"] = name or (response.history and response.history[0] or response).request.path_url
+        # Get response length
+        try:
+            response_length = len(response.content or b"")
+        except:
+            response_length = 0
         
-        # get the length of the content, but if the argument stream is set to True, we take
-        # the size from the content-length header, in order to not trigger fetching of the body
-        if kwargs.get("stream", False):
-            request_meta["content_size"] = int(response.headers.get("content-length") or 0)
-        else:
-            request_meta["content_size"] = len(response.content or b"")
+        # Store metadata on response for potential use by ResponseContextManager
+        response.locust_request_meta = {
+            "method": method,
+            "name": name,
+            "response_time": response_time,
+            "content_size": response_length,
+        }
         
         if catch_response:
-            response.locust_request_meta = request_meta
-            return ResponseContextManager(response)
+            response = ResponseContextManager(response)
         else:
-            try:
-                response.raise_for_status()
-            except RequestException as e:
+            # Fire events for normal responses
+            if response.status_code >= 400:
                 events.request_failure.fire(
-                    request_type=request_meta["method"], 
-                    name=request_meta["name"], 
-                    response_time=request_meta["response_time"], 
-                    exception=e, 
+                    request_type=method,
+                    name=name,
+                    response_time=response_time,
+                    exception=None,
                 )
             else:
                 events.request_success.fire(
-                    request_type=request_meta["method"],
-                    name=request_meta["name"],
-                    response_time=request_meta["response_time"],
-                    response_length=request_meta["content_size"],
+                    request_type=method,
+                    name=name,
+                    response_time=response_time,
+                    response_length=response_length,
                 )
-            return response
-    
+        
+        return response
+
     def _send_request_safe_mode(self, method, url, **kwargs):
         """
         Send an HTTP request, and catch any exception that might occur due to connection problems.
@@ -155,14 +146,15 @@ class HttpSession(requests.Session):
         Safe mode has been removed from requests 1.x.
         """
         try:
-            return requests.Session.request(self, method, url, **kwargs)
+            return super(HttpSession, self).request(method, url, **kwargs)
         except (MissingSchema, InvalidSchema, InvalidURL):
             raise
         except RequestException as e:
+            # Create a response-like object with the error
             r = LocustResponse()
             r.error = e
-            r.status_code = 0  # with this status_code, content returns None
-            r.request = Request(method, url).prepare() 
+            r.status_code = 0
+            r.request = Request(method, url).prepare()
             return r
 
 
